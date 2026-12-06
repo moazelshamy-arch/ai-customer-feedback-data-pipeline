@@ -1,0 +1,23 @@
+﻿paths:
+  raw_dir: "data/raw/"
+  bronze_dir: "data/bronze/"
+  silver_dir: "data/silver/"
+  gold_dir: "data/gold/"
+  failed_dir: "data/failed/"
+  logs_dir: "logs/"
+
+schema_defaults:
+  category: "Fashion"
+  default_source: "Kaggle_Real"
+  min_text_length: 3
+
+ai_model:
+  sentiment_model: "cardiffnlp/twitter-xlm-roberta-base-sentiment"
+  batch_size: 64
+  max_length: 128
+  checkpoint_every: 1000
+
+database:
+  schema_path: "sql/warehouse_schema.sql"
+  views_path: "sql/aggregations.sql"
+  chunk_size: 2500

@@ -1,0 +1,48 @@
+﻿x-airflow-common: &airflow-common
+  build: .
+  env_file:
+    - .env
+  environment:
+    AIRFLOW__CORE__EXECUTOR: SequentialExecutor
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: sqlite:////opt/airflow/db/airflow.db
+    AIRFLOW__CORE__LOAD_EXAMPLES: 'false'
+    AIRFLOW__WEBSERVER__SECRET_KEY: 'sentiflow_airflow_secret_key_2026'
+    PYTHONPATH: /opt/airflow/project
+  volumes:
+    - ./airflow/dags:/opt/airflow/dags
+    - airflow_db_vol:/opt/airflow/db
+    - ./src:/opt/airflow/project/src
+    - ./config:/opt/airflow/project/config
+    - ./sql:/opt/airflow/project/sql
+    - ./data:/opt/airflow/project/data
+    - ./logs:/opt/airflow/project/logs
+    - ./.env:/opt/airflow/project/.env
+  working_dir: /opt/airflow/project
+
+services:
+  airflow-init:
+    <<: *airflow-common
+    user: "0:0"
+    entrypoint: /bin/bash
+    command: -c "mkdir -p /opt/airflow/db && chown -R 50000:0 /opt/airflow/db && su -s /bin/bash airflow -c 'airflow db migrate && (airflow users create --username admin --firstname Moaz --lastname Elshamy --role Admin --email admin@example.com --password admin || true)'"
+
+  airflow-webserver:
+    <<: *airflow-common
+    command: airflow webserver
+    ports:
+      - "8080:8080"
+    restart: unless-stopped
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+
+  airflow-scheduler:
+    <<: *airflow-common
+    command: airflow scheduler
+    restart: unless-stopped
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+
+volumes:
+  airflow_db_vol:

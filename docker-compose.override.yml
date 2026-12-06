@@ -1,0 +1,17 @@
+services:
+  airflow-webserver:
+    environment:
+      AIRFLOW__WEBSERVER__WORKERS: "1"
+      AIRFLOW__CORE__LOAD_EXAMPLES: "False"
+      PIPELINE_BATCH_SIZE: "100"
+
+  airflow-scheduler:
+    environment:
+      AIRFLOW__CORE__PARALLELISM: "4"
+      AIRFLOW__CORE__MAX_ACTIVE_TASKS_PER_DAG: "2"
+      AIRFLOW__SCHEDULER__MIN_FILE_PROCESS_INTERVAL: "30"
+      AIRFLOW__SCHEDULER__DAG_DIR_LIST_INTERVAL: "60"
+      AIRFLOW__CORE__LOAD_EXAMPLES: "False"
+      OMP_NUM_THREADS: "2"
+      TOKENIZERS_PARALLELISM: "false"
+      PIPELINE_BATCH_SIZE: "100"
