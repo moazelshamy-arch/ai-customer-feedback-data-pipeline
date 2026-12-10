@@ -1,13 +1,23 @@
-﻿.env
+﻿# Secrets & local configs (replaced by .example templates)
+.env
+config/database.yaml
+
+# Large datasets (keep only lightweight samples)
+data/*
+!data/samples/
+!data/samples/**
+
+# Allow example templates
+!*.example
+!.env.example
+
+# Environments, logs & runtime artifacts
 .venv/
+venv/
 __pycache__/
-*.py[cod]
-logs/
-airflow/logs/
-*.db*
-*.pid
+*.pyc
 *.log
-data/raw/
-data/bronze/
-data/silver/
-data/gold/
+*.jsonl
+airflow_db/
+postgres_data/
+*.zip

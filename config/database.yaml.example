@@ -1,0 +1,8 @@
+database:
+  driver: "ODBC Driver 18 for SQL Server"
+  server: "your-server.database.windows.net"
+  database: "feedback_dw"
+  username: "your_sql_admin"
+  password: "${DB_PASSWORD}"
+  encrypt: true
+  trust_server_certificate: false

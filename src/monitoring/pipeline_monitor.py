@@ -187,6 +187,7 @@ def collect_stage_telemetry(config_path: str = "config/config.yaml") -> pd.DataF
         })
 
     df = pd.DataFrame(records).drop_duplicates(subset=["run_id", "stage_name"], keep="last")
+    df = df[df["duration_seconds"] <= 3600]
     out_csv = os.path.join(logs_dir, "monitoring_stage_runs.csv")
     df.to_csv(out_csv, index=False, encoding="utf-8-sig")
     logger.info(f"Collected {len(df):,} pipeline stage run metrics -> {out_csv}")
@@ -290,7 +291,6 @@ def build_hourly_throughput(config_path: str = "config/config.yaml") -> pd.DataF
 
 def upload_monitoring_to_azure_sql(config_path: str = "config/config.yaml") -> None:
     config = load_config(config_path)
-    logs_dir = config["paths"]["logs_dir"]
 
     runs_df = collect_stage_telemetry(config_path)
     err_df = analyze_data_quality_errors(config_path)
@@ -301,7 +301,6 @@ def upload_monitoring_to_azure_sql(config_path: str = "config/config.yaml") -> N
     execute_sql_script(engine, "sql/monitoring_schema.sql")
     logger.info("Verified Monitoring Tables in Azure SQL Database.")
 
-    # 1. Upsert Fact_Pipeline_Runs
     if not runs_df.empty:
         existing_runs = pd.read_sql("SELECT run_id, stage_name FROM Fact_Pipeline_Runs", engine)
         existing_pairs = set(zip(existing_runs["run_id"], existing_runs["stage_name"]))
@@ -319,7 +318,6 @@ def upload_monitoring_to_azure_sql(config_path: str = "config/config.yaml") -> N
             new_runs[cols].to_sql("Fact_Pipeline_Runs", engine, if_exists="append", index=False, chunksize=1000)
         logger.info(f"Fact_Pipeline_Runs: inserted {len(new_runs):,} new stage records.")
 
-    # 2. Refresh Fact_Pipeline_Errors snapshot
     if not err_df.empty:
         snap_dates = tuple(err_df["snapshot_date"].unique().tolist())
         with engine.begin() as conn:
@@ -329,7 +327,6 @@ def upload_monitoring_to_azure_sql(config_path: str = "config/config.yaml") -> N
         err_df.to_sql("Fact_Pipeline_Errors", engine, if_exists="append", index=False, chunksize=1000)
         logger.info(f"Fact_Pipeline_Errors: uploaded {len(err_df):,} error breakdown rows.")
 
-    # 3. Refresh Fact_Pipeline_Throughput_Hourly
     if not tp_df.empty:
         with engine.begin() as conn:
             conn.execute(sa.text("TRUNCATE TABLE Fact_Pipeline_Throughput_Hourly"))

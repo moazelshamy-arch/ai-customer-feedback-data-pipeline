@@ -1,0 +1,8 @@
+﻿snapshot_date,stage_name,error_category,raw_failure_code,error_count,day_of_week,hour_of_day
+2026-12-09,Ingestion,Schema / Missing Product Name,missing_or_invalid_product_name,3424672,Wednesday,22
+2026-12-09,Ingestion,Data Quality / Text Too Short,text_length_lt_3,17068,Wednesday,22
+2026-12-09,Ingestion,Schema / Missing Product ID,missing_product_id,49338,Wednesday,22
+2026-12-09,Ingestion,Validation / Invalid Rating,invalid_rating_range,609,Wednesday,22
+2026-12-09,Ingestion,Data Quality / Duplicate ID,duplicate_review_id,4357,Wednesday,22
+2026-12-02,Cleaning,Data Quality / Duplicate Text,duplicate_review_content,7368,Wednesday,21
+2026-12-02,Cleaning,Data Quality / Text Too Short,text_length_lt_3,6,Wednesday,21
