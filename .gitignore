@@ -1,4 +1,4 @@
-﻿# Secrets & local configs (replaced by .example templates)
+# Secrets & local configs (replaced by .example templates)
 .env
 config/database.yaml
 

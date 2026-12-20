@@ -1,20 +1,18 @@
+# Core Data & Config
 pandas==2.1.4
-numpy>=2.1.0
+numpy>=1.26.4,<2.0.0
 pyyaml>=6.0.2
 python-dotenv>=1.0.1
+
+# NLP / Hugging Face (torch CPU is installed separately in Dockerfile)
 transformers>=4.48.0
 sentencepiece>=0.2.0
-protobuf>=5.28.0
-tiktoken>=0.8.0
-sqlalchemy>=2.0.36
+protobuf>=5.27.0,<6.0.0
+typing_extensions>=4.13.0
+
+# Database (SQLAlchemy <2.0 kept aligned with Apache Airflow 2.9.3)
+sqlalchemy>=1.4.36,<2.0
 pyodbc>=5.2.0
-azure-storage-blob>=12.24.0
-azure-identity>=1.19.0
-requests>=2.32.3
+
+# Testing
 pytest>=8.3.4
-openpyxl>=3.1.5
-
-typing_extensions>=4.15.0
-
-protobuf>=5.27.0
-sentencepiece>=0.2.0

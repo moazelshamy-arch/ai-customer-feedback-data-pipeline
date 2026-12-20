@@ -1,120 +1,281 @@
-﻿import os
-from datetime import datetime, timezone
+"""Star Schema Warehouse Transformation stage (Gold CSV -> Dim/Fact CSVs).
+
+Outputs inside `warehouse_dir` (defaults to `<gold_dir>/warehouse_tables`):
+- dim_product.csv
+- dim_date.csv
+- fact_customer_feedback.csv
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+from pathlib import Path
+from typing import Any, Dict, Optional
+
 import pandas as pd
-import yaml
-from src.utils.logger import get_logger
 
-logger = get_logger("warehouse_transformer")
+from src.utils.common import load_config, truncate_utf16
+
+try:
+    from src.utils.common import setup_logger
+except ImportError:  # pragma: no cover
+    def setup_logger(name: str, log_dir: Optional[str] = None) -> logging.Logger:
+        lg = logging.getLogger(name)
+        lg.setLevel(logging.INFO)
+        if not lg.handlers:
+            handler = logging.StreamHandler()
+            handler.setFormatter(logging.Formatter("%(asctime)s | %(levelname)s | %(name)s | %(message)s"))
+            lg.addHandler(handler)
+        return lg
+
+try:
+    from src.utils.common import atomic_write_csv
+except ImportError:  # pragma: no cover
+    def atomic_write_csv(df: pd.DataFrame, path: str | Path, index: bool = False, encoding: str = "utf-8-sig") -> None:
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = target.with_suffix(target.suffix + ".tmp")
+        df.to_csv(tmp_path, index=index, encoding=encoding)
+        os.replace(tmp_path, target)
 
 
-def truncate_utf16(val, max_bytes: int = 500):
-    if val is None or pd.isna(val) or isinstance(val, float):
-        return None
-    txt = str(val).strip()
-    if not txt:
-        return None
-    return txt.encode("utf-16-le")[:max_bytes].decode("utf-16-le", errors="ignore")
+DIM_PRODUCT_COLS = ["product_key", "product_id", "product_name", "category"]
+DIM_DATE_COLS = [
+    "date_key",
+    "full_date",
+    "year",
+    "quarter",
+    "month",
+    "month_name",
+    "day",
+    "day_name",
+    "day_of_week",
+    "is_weekend",
+]
+FACT_COLS = [
+    "review_id",
+    "product_key",
+    "date_key",
+    "review_title",
+    "review_text",
+    "language",
+    "rating",
+    "ai_rating",
+    "sentiment",
+    "confidence",
+    "issue_type",
+    "source",
+    "has_original_date",
+]
+
+VALID_SENTIMENTS = {"POSITIVE", "NEUTRAL", "NEGATIVE"}
 
 
-def load_config(config_path: str = "config/config.yaml") -> dict:
-    with open(config_path, "r", encoding="utf-8") as f:
-        return yaml.safe_load(f)
+def _safe_truncate(value: Any, max_bytes: int, default: str = "") -> str:
+    try:
+        res = truncate_utf16(value, max_bytes)
+    except TypeError:
+        res = "" if value is None else str(value)[: max_bytes // 2]
+    if res is None:
+        return default
+    out = str(res)
+    return out if out and out.lower() != "nan" else default
+
+
+def _to_binary_flag(series: pd.Series) -> pd.Series:
+    norm = series.fillna("0").astype(str).str.strip().str.lower()
+    return norm.isin({"1", "true", "yes", "y", "1.0"}).astype("int64")
+
+
+def _parse_dates_uniform(series: pd.Series) -> pd.Series:
+    parsed = pd.to_datetime(series, format="mixed", utc=True, errors="coerce")
+    return parsed.dt.tz_convert(None)
 
 
 def build_dim_product(df: pd.DataFrame) -> pd.DataFrame:
-    dim_prod = (
-        df[["product_id", "product_name", "category"]]
-        .drop_duplicates(subset=["product_id"], keep="first")
-        .sort_values("product_id")
-        .reset_index(drop=True)
+    if df.empty or "product_id" not in df.columns:
+        return pd.DataFrame(columns=DIM_PRODUCT_COLS)
+
+    work = pd.DataFrame()
+    work["product_id"] = df["product_id"].fillna("").astype(str).str.strip()
+    work["product_name"] = (
+        df["product_name"].fillna("").astype(str).str.strip()
+        if "product_name" in df.columns
+        else ""
     )
-    dim_prod["product_name"] = dim_prod["product_name"].apply(lambda x: truncate_utf16(x, 500))
-    dim_prod.insert(0, "product_key", range(1, len(dim_prod) + 1))
-    return dim_prod
+    work["category"] = (
+        df["category"].fillna("").astype(str).str.strip()
+        if "category" in df.columns
+        else ""
+    )
+    work = work[work["product_id"] != ""].copy()
+    if work.empty:
+        return pd.DataFrame(columns=DIM_PRODUCT_COLS)
+
+    work["_has_real_name"] = (
+        (work["product_name"] != "")
+        & (~work["product_name"].str.startswith("Product_"))
+        & (work["product_name"].str.lower() != "nan")
+    ).astype(int)
+    work["_has_real_cat"] = (
+        (work["category"] != "")
+        & (~work["category"].str.lower().isin({"unknown", "uncategorized", "nan", "none"}))
+    ).astype(int)
+
+    work = work.sort_values(
+        by=["product_id", "_has_real_name", "_has_real_cat"],
+        ascending=[True, False, False],
+        kind="mergesort",
+    )
+    dedup = work.drop_duplicates(subset=["product_id"], keep="first").reset_index(drop=True)
+
+    dedup["product_id"] = dedup["product_id"].apply(lambda x: _safe_truncate(x, 200, ""))
+    dedup["product_name"] = [
+        _safe_truncate(name, 500, f"Product_{pid}") if (name and name.lower() != "nan") else f"Product_{pid}"
+        for pid, name in zip(dedup["product_id"].tolist(), dedup["product_name"].tolist())
+    ]
+    dedup["category"] = dedup["category"].apply(
+        lambda c: _safe_truncate(c, 200, "Uncategorized")
+        if (c and c.lower() not in {"nan", "none", ""})
+        else "Uncategorized"
+    )
+    dedup["product_key"] = range(1, len(dedup) + 1)
+    return dedup[DIM_PRODUCT_COLS]
 
 
-def build_dim_date(df: pd.DataFrame) -> pd.DataFrame:
-    dates = pd.Series(sorted(pd.to_datetime(df["review_date"], errors="coerce").dropna().unique()))
-    return pd.DataFrame({
-        "date_key": dates.dt.strftime("%Y%m%d").astype(int),
-        "full_date": dates.dt.strftime("%Y-%m-%d"),
-        "year_num": dates.dt.year,
-        "quarter_num": dates.dt.quarter,
-        "month_num": dates.dt.month,
-        "month_name": dates.dt.strftime("%B"),
-    })
+def build_dim_date(date_series: pd.Series) -> pd.DataFrame:
+    if date_series is None or len(date_series) == 0:
+        return pd.DataFrame(columns=DIM_DATE_COLS)
+
+    parsed = _parse_dates_uniform(date_series).dropna()
+    if parsed.empty:
+        return pd.DataFrame(columns=DIM_DATE_COLS)
+
+    unique_ts = pd.Series(pd.DatetimeIndex(sorted(parsed.dt.normalize().unique())))
+    dim = pd.DataFrame()
+    dim["date_key"] = unique_ts.dt.strftime("%Y%m%d").astype("int64")
+    dim["full_date"] = unique_ts.dt.strftime("%Y-%m-%d")
+    dim["year"] = unique_ts.dt.year.astype("int64")
+    dim["quarter"] = unique_ts.dt.quarter.astype("int64")
+    dim["month"] = unique_ts.dt.month.astype("int64")
+    dim["month_name"] = unique_ts.dt.month_name()
+    dim["day"] = unique_ts.dt.day.astype("int64")
+    dim["day_name"] = unique_ts.dt.day_name()
+    dim["day_of_week"] = (unique_ts.dt.dayofweek + 1).astype("int64")  # 1=Mon .. 7=Sun
+    dim["is_weekend"] = (unique_ts.dt.dayofweek >= 5).astype("int64")   # Sat/Sun=1
+    return dim[DIM_DATE_COLS]
 
 
-def run_warehouse_transformation(config_path: str = "config/config.yaml") -> dict:
-    config = load_config(config_path)
-    paths = config["paths"]
-    gold_dir = paths["gold_dir"]
-    silver_dir = paths["silver_dir"]
-    os.makedirs(gold_dir, exist_ok=True)
+def run_warehouse_transformation(config_path: str = "config/config.yaml") -> Dict[str, pd.DataFrame]:
+    cfg = load_config(config_path)
+    paths = cfg.get("paths", {})
+    gold_dir = Path(paths.get("gold_dir", "data/gold"))
+    warehouse_dir = Path(paths.get("warehouse_dir") or (gold_dir / "warehouse_tables"))
+    logs_dir = paths.get("logs_dir", "logs")
+    logger = setup_logger("warehouse", logs_dir)
 
-    gold_input = os.path.join(gold_dir, "gold_reviews.csv")
-    silver_input = os.path.join(silver_dir, "silver_reviews.csv")
+    gold_path = gold_dir / "gold_reviews.csv"
+    empty_result = {
+        "dim_product": pd.DataFrame(columns=DIM_PRODUCT_COLS),
+        "dim_date": pd.DataFrame(columns=DIM_DATE_COLS),
+        "fact": pd.DataFrame(columns=FACT_COLS),
+    }
 
-    if os.path.exists(gold_input):
-        logger.info(f"Reading AI-enriched Gold dataset: {gold_input}")
-        df = pd.read_csv(gold_input, dtype=str)
-    elif os.path.exists(silver_input):
-        logger.warning("gold_reviews.csv not found yet. Running in fallback mode using silver_reviews.csv...")
-        df = pd.read_csv(silver_input, dtype=str)
-        for col, default_val in [
-            ("sentiment", "NEUTRAL"),
-            ("confidence", "0.0"),
-            ("ai_rating", "3"),
-            ("issue_type", "Unclassified"),
-        ]:
-            if col not in df.columns:
-                df[col] = default_val
-    else:
-        raise FileNotFoundError("Neither gold_reviews.csv nor silver_reviews.csv was found.")
+    if not gold_path.exists() or gold_path.stat().st_size == 0:
+        logger.warning("Gold file not found or empty: %s", gold_path)
+        return empty_result
 
-    logger.info(f"Building Star Schema v3.1 tables from {len(df):,} records...")
+    gold_df = pd.read_csv(gold_path, dtype=str, encoding="utf-8-sig")
+    if gold_df.empty:
+        logger.warning("Gold file contains 0 rows: %s", gold_path)
+        return empty_result
 
-    dim_product = build_dim_product(df)
-    dim_date = build_dim_date(df)
+    required_cols = {"review_id", "product_id"}
+    missing = required_cols - set(gold_df.columns)
+    if missing:
+        raise ValueError(f"Missing required columns in {gold_path}: {sorted(missing)}")
 
-    df = df.merge(dim_product[["product_id", "product_key"]], on="product_id", how="left")
-    df["date_key"] = pd.to_datetime(df["review_date"], errors="coerce").dt.strftime("%Y%m%d").astype("Int64")
-    df["rating"] = pd.to_numeric(df["rating"], errors="coerce").astype("Int64")
-    df["ai_rating"] = pd.to_numeric(df.get("ai_rating", 3), errors="coerce").fillna(3).clip(1, 5).astype(int)
-    df["confidence"] = pd.to_numeric(df.get("confidence", 0.0), errors="coerce").fillna(0.0).round(4)
-    df["has_original_date"] = pd.to_numeric(df.get("has_original_date", 1), errors="coerce").fillna(1).astype(int)
+    for col, default in [
+        ("product_name", ""),
+        ("category", "Uncategorized"),
+        ("review_title", ""),
+        ("review_text", ""),
+        ("language", "unknown"),
+        ("rating", None),
+        ("ai_rating", "3"),
+        ("sentiment", "NEUTRAL"),
+        ("confidence", "0.0"),
+        ("issue_type", "General"),
+        ("source", "unknown"),
+        ("review_date", ""),
+        ("has_original_date", "0"),
+    ]:
+        if col not in gold_df.columns:
+            gold_df[col] = default
 
-    if "_processed_at" not in df.columns:
-        df["_processed_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    gold_df["review_id"] = gold_df["review_id"].fillna("").astype(str).str.strip()
+    gold_df["product_id"] = gold_df["product_id"].fillna("").astype(str).str.strip()
+    gold_df = gold_df[(gold_df["review_id"] != "") & (gold_df["product_id"] != "")].copy()
+    before_dedup = len(gold_df)
+    gold_df = gold_df.drop_duplicates(subset=["review_id"], keep="last").reset_index(drop=True)
+    if before_dedup != len(gold_df):
+        logger.info("Deduplicated gold rows by review_id: %d -> %d", before_dedup, len(gold_df))
 
-    fact_df = pd.DataFrame({
-        "feedback_key": range(1, len(df) + 1),
-        "review_id": df["review_id"],
-        "product_key": df["product_key"],
-        "date_key": df["date_key"],
-        "has_original_date": df["has_original_date"],
-        "review_title": df["review_title"].apply(lambda x: truncate_utf16(x, 290)) if "review_title" in df.columns else None,
-        "language": df.get("language", "en").fillna("en"),
-        "rating": df["rating"],
-        "ai_rating": df["ai_rating"],
-        "sentiment": df["sentiment"],
-        "confidence": df["confidence"],
-        "issue_type": df["issue_type"].fillna("General Feedback").apply(lambda x: truncate_utf16(x, 290)),
-        "source": df["source"],
-        "_processed_at": df["_processed_at"],
-    })
+    dim_product = build_dim_product(gold_df)
+    dim_date = build_dim_date(gold_df["review_date"])
 
-    warehouse_dir = os.path.join(gold_dir, "warehouse_tables")
-    os.makedirs(warehouse_dir, exist_ok=True)
-    dim_product.to_csv(os.path.join(warehouse_dir, "dim_product.csv"), index=False, encoding="utf-8-sig")
-    dim_date.to_csv(os.path.join(warehouse_dir, "dim_date.csv"), index=False, encoding="utf-8-sig")
-    fact_df.to_csv(os.path.join(warehouse_dir, "fact_customer_feedback.csv"), index=False, encoding="utf-8-sig")
+    product_key_map = dict(zip(dim_product["product_id"].tolist(), dim_product["product_key"].tolist()))
+    parsed_dates = _parse_dates_uniform(gold_df["review_date"])
+
+    fact = pd.DataFrame()
+    fact["review_id"] = gold_df["review_id"].apply(lambda x: _safe_truncate(x, 200, ""))
+    fact["product_key"] = gold_df["product_id"].map(product_key_map)
+    fact["date_key"] = parsed_dates.dt.strftime("%Y%m%d")
+
+    valid_keys_mask = fact["product_key"].notna() & fact["date_key"].notna() & (fact["review_id"] != "")
+    dropped_invalid_keys = int((~valid_keys_mask).sum())
+    if dropped_invalid_keys > 0:
+        logger.warning("Dropping %d row(s) with invalid/missing product_key or date_key", dropped_invalid_keys)
+
+    valid_idx = fact.index[valid_keys_mask]
+    fact = fact.loc[valid_idx].copy()
+    src = gold_df.loc[valid_idx]
+
+    fact["product_key"] = fact["product_key"].astype("int64")
+    fact["date_key"] = fact["date_key"].astype("int64")
+    fact["review_title"] = src["review_title"].apply(lambda x: _safe_truncate(x, 500, ""))
+    fact["review_text"] = src["review_text"].apply(lambda x: _safe_truncate(x, 4000, ""))
+    fact["language"] = src["language"].fillna("unknown").astype(str).str.strip().str.lower().apply(
+        lambda x: _safe_truncate(x, 20, "unknown")
+    )
+    fact["rating"] = pd.to_numeric(src["rating"], errors="coerce").round().clip(1, 5).astype("Int64")
+
+    sentiment_norm = src["sentiment"].fillna("NEUTRAL").astype(str).str.strip().str.upper()
+    sentiment_norm = sentiment_norm.where(sentiment_norm.isin(VALID_SENTIMENTS), "NEUTRAL")
+    fact["sentiment"] = sentiment_norm
+
+    fact["ai_rating"] = pd.to_numeric(src["ai_rating"], errors="coerce").fillna(3).round().clip(1, 5).astype("int64")
+    fact["confidence"] = pd.to_numeric(src["confidence"], errors="coerce").fillna(0.0).clip(0.0, 1.0).round(4)
+    fact["issue_type"] = src["issue_type"].apply(lambda x: _safe_truncate(x, 100, "General"))
+    fact["source"] = src["source"].apply(lambda x: _safe_truncate(x, 100, "unknown"))
+    fact["has_original_date"] = _to_binary_flag(src["has_original_date"])
+    fact = fact[FACT_COLS].reset_index(drop=True)
+
+    warehouse_dir.mkdir(parents=True, exist_ok=True)
+    atomic_write_csv(dim_product, warehouse_dir / "dim_product.csv", index=False, encoding="utf-8-sig")
+    atomic_write_csv(dim_date, warehouse_dir / "dim_date.csv", index=False, encoding="utf-8-sig")
+    atomic_write_csv(fact, warehouse_dir / "fact_customer_feedback.csv", index=False, encoding="utf-8-sig")
 
     logger.info(
-        f"Star Schema v3.1 built: Dim_Product={len(dim_product):,}, Dim_Date={len(dim_date):,}, Fact={len(fact_df):,}"
+        "Warehouse tables written -> dim_product=%d | dim_date=%d | fact=%d (dropped_invalid_keys=%d)",
+        len(dim_product),
+        len(dim_date),
+        len(fact),
+        dropped_invalid_keys,
     )
-    return {"dim_product": dim_product, "dim_date": dim_date, "fact": fact_df}
-
-
-if __name__ == "__main__":
-    run_warehouse_transformation()
+    return {
+        "dim_product": dim_product,
+        "dim_date": dim_date,
+        "fact": fact,
+    }

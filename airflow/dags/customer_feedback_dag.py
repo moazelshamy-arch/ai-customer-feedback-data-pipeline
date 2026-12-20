@@ -1,134 +1,128 @@
+"""Airflow DAG for end-to-end AI Customer Feedback Data Pipeline."""
+
 from __future__ import annotations
 
-import logging
 import os
 import sys
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 from airflow import DAG
 from airflow.operators.python import PythonOperator
 
-PROJECT_ROOT = os.getenv("PROJECT_ROOT", "/opt/airflow/project" if os.path.isdir("/opt/airflow/project") else "/opt/airflow")
-if PROJECT_ROOT not in sys.path:
-    sys.path.insert(0, PROJECT_ROOT)
+PROJECT_ROOT = (
+    Path("/opt/airflow/project")
+    if Path("/opt/airflow/project/src").exists()
+    else Path(__file__).resolve().parents[2]
+)
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 
-logger = logging.getLogger("customer_feedback_dag")
-BATCH_SIZE = int(os.getenv("PIPELINE_BATCH_SIZE", "100"))
+CONFIG_PATH = str(PROJECT_ROOT / "config" / "config.yaml")
+DB_CONFIG_PATH = str(PROJECT_ROOT / "config" / "database.yaml")
+
+
+def _prepare_runtime() -> None:
+    os.chdir(PROJECT_ROOT)
+    if str(PROJECT_ROOT) not in sys.path:
+        sys.path.insert(0, str(PROJECT_ROOT))
+
+
+def _task_ingest(**context) -> dict:
+    _prepare_runtime()
+    from src.ingestion.ingestion import run_ingestion
+    from src.monitoring.pipeline_monitor import record_stage_telemetry
+
+    run_id = str(context.get("run_id", "airflow_run"))
+    t0 = datetime.now(timezone.utc)
+    res = run_ingestion(config_path=CONFIG_PATH)
+    rec_in = int(res.get("total", 0)) if isinstance(res, dict) else 0
+    rec_out = int(res.get("valid", 0)) if isinstance(res, dict) else 0
+    record_stage_telemetry(run_id, 1, "ingestion", t0, datetime.now(timezone.utc), rec_in, rec_out, "SUCCESS", str(PROJECT_ROOT / "logs"))
+    return res if isinstance(res, dict) else {"valid": rec_out}
+
+
+def _task_clean(**context) -> int:
+    _prepare_runtime()
+    from src.preprocessing.cleaning import run_cleaning
+    from src.monitoring.pipeline_monitor import record_stage_telemetry
+
+    run_id = str(context.get("run_id", "airflow_run"))
+    t0 = datetime.now(timezone.utc)
+    df = run_cleaning(config_path=CONFIG_PATH)
+    rec_out = len(df) if df is not None else 0
+    record_stage_telemetry(run_id, 2, "cleaning", t0, datetime.now(timezone.utc), rec_out, rec_out, "SUCCESS", str(PROJECT_ROOT / "logs"))
+    return rec_out
+
+
+def _task_sentiment(**context) -> int:
+    _prepare_runtime()
+    from src.ai.sentiment_analysis import run_sentiment_analysis
+    from src.monitoring.pipeline_monitor import record_stage_telemetry
+
+    run_id = str(context.get("run_id", "airflow_run"))
+    t0 = datetime.now(timezone.utc)
+    df = run_sentiment_analysis(config_path=CONFIG_PATH)
+    rec_out = len(df) if df is not None else 0
+    record_stage_telemetry(run_id, 3, "sentiment_analysis", t0, datetime.now(timezone.utc), rec_out, rec_out, "SUCCESS", str(PROJECT_ROOT / "logs"))
+    return rec_out
+
+
+def _task_transform_warehouse(**context) -> int:
+    _prepare_runtime()
+    from src.transformations.warehouse_transformer import run_warehouse_transformation
+    from src.monitoring.pipeline_monitor import record_stage_telemetry
+
+    run_id = str(context.get("run_id", "airflow_run"))
+    t0 = datetime.now(timezone.utc)
+    tables = run_warehouse_transformation(config_path=CONFIG_PATH)
+    fact_rows = len(tables["fact"]) if isinstance(tables, dict) and "fact" in tables else 0
+    record_stage_telemetry(run_id, 4, "warehouse_transformation", t0, datetime.now(timezone.utc), fact_rows, fact_rows, "SUCCESS", str(PROJECT_ROOT / "logs"))
+    return fact_rows
+
+
+def _task_load_azure_sql(**context) -> dict:
+    _prepare_runtime()
+    from src.database.connection import load_warehouse_to_sql
+    from src.monitoring.pipeline_monitor import record_stage_telemetry
+
+    run_id = str(context.get("run_id", "airflow_run"))
+    t0 = datetime.now(timezone.utc)
+    counts = load_warehouse_to_sql(config_path=CONFIG_PATH, db_config_path=DB_CONFIG_PATH)
+    fact_rows = int(counts.get("fact", 0)) if isinstance(counts, dict) else 0
+    record_stage_telemetry(run_id, 5, "azure_sql_load", t0, datetime.now(timezone.utc), fact_rows, fact_rows, "SUCCESS", str(PROJECT_ROOT / "logs"))
+    return counts
+
+
+def _task_update_monitoring(**context) -> dict:
+    _prepare_runtime()
+    from src.monitoring.pipeline_monitor import upload_monitoring_to_azure_sql
+
+    return upload_monitoring_to_azure_sql(config_path=CONFIG_PATH, db_config_path=DB_CONFIG_PATH)
+
 
 default_args = {
-    "owner": "data_engineering_team",
+    "owner": "data-engineering",
     "depends_on_past": False,
-    "email_on_failure": False,
-    "email_on_retry": False,
     "retries": 1,
-    "retry_delay": timedelta(seconds=30),
-    "execution_timeout": timedelta(minutes=4),
-    "do_xcom_push": False,
+    "retry_delay": timedelta(minutes=1),
 }
-
-
-def _prepare_env() -> None:
-    if os.path.isdir(PROJECT_ROOT):
-        os.chdir(PROJECT_ROOT)
-    os.environ["OMP_NUM_THREADS"] = "2"
-    os.environ["TOKENIZERS_PARALLELISM"] = "false"
-
-
-def task_ingest_bronze() -> None:
-    _prepare_env()
-    from src.ingestion.ingestion import run_ingestion
-
-    logger.info(f"Running Bronze micro-batch ingestion (batch_size={BATCH_SIZE})...")
-    stats = run_ingestion(batch_size=BATCH_SIZE)
-    logger.info(f"Bronze completed: {stats}")
-
-
-def task_clean_silver() -> None:
-    _prepare_env()
-    from src.preprocessing.cleaning import run_cleaning
-
-    logger.info("Running Silver preprocessing & cleaning...")
-    run_cleaning()
-
-
-def task_ai_sentiment() -> None:
-    _prepare_env()
-    from src.ai.sentiment_analysis import run_sentiment_analysis
-
-    logger.info("Running Hugging Face AI sentiment analysis on micro-batch...")
-    run_sentiment_analysis()
-
-
-def task_transform_warehouse() -> None:
-    _prepare_env()
-    from src.transformations.warehouse_transformer import run_warehouse_transformation
-
-    logger.info("Building Star Schema dimensions and fact tables...")
-    summary = run_warehouse_transformation()
-    logger.info(f"Warehouse transformation summary: {summary}")
-
-
-def task_load_azure_sql() -> None:
-    _prepare_env()
-    from src.database.connection import load_warehouse_to_sql
-
-    logger.info("Loading transformed tables to Azure SQL...")
-    load_warehouse_to_sql()
-
-
-def task_update_telemetry() -> None:
-    _prepare_env()
-    from src.monitoring.pipeline_monitor import (
-        analyze_data_quality_errors,
-        build_hourly_throughput,
-        collect_stage_telemetry,
-        upload_monitoring_to_azure_sql,
-    )
-
-    collect_stage_telemetry()
-    analyze_data_quality_errors()
-    build_hourly_throughput()
-    upload_monitoring_to_azure_sql()
-
 
 with DAG(
     dag_id="customer_feedback_ai_pipeline",
     default_args=default_args,
-    description="Incremental 100-row micro-batch Customer Feedback AI Pipeline to Azure SQL",
+    description="Medallion ETL pipeline: Raw -> Bronze -> Silver -> AI Gold -> Star Schema -> Azure SQL",
     schedule="*/5 * * * *",
     start_date=datetime(2026, 12, 1),
     catchup=False,
     max_active_runs=1,
-    tags=["ai", "azure-sql", "data-engineering", "schema-v3.1"],
+    tags=["customer-feedback", "medallion", "azure-sql"],
 ) as dag:
-    ingest_task = PythonOperator(
-        task_id="ingest_bronze_microbatch",
-        python_callable=task_ingest_bronze,
-    )
+    ingest = PythonOperator(task_id="ingest_data", python_callable=_task_ingest)
+    clean = PythonOperator(task_id="clean_data", python_callable=_task_clean)
+    sentiment = PythonOperator(task_id="analyze_sentiment", python_callable=_task_sentiment)
+    transform = PythonOperator(task_id="transform_warehouse", python_callable=_task_transform_warehouse)
+    load_sql = PythonOperator(task_id="load_to_azure_sql", python_callable=_task_load_azure_sql)
+    telemetry = PythonOperator(task_id="update_monitoring_telemetry", python_callable=_task_update_monitoring)
 
-    clean_task = PythonOperator(
-        task_id="clean_silver_layer",
-        python_callable=task_clean_silver,
-    )
-
-    sentiment_task = PythonOperator(
-        task_id="ai_sentiment_scoring",
-        python_callable=task_ai_sentiment,
-    )
-
-    warehouse_task = PythonOperator(
-        task_id="transform_star_schema",
-        python_callable=task_transform_warehouse,
-    )
-
-    load_cloud_task = PythonOperator(
-        task_id="load_to_azure_sql",
-        python_callable=task_load_azure_sql,
-    )
-
-    telemetry_task = PythonOperator(
-        task_id="update_monitoring_telemetry",
-        python_callable=task_update_telemetry,
-    )
-
-    ingest_task >> clean_task >> sentiment_task >> warehouse_task >> load_cloud_task >> telemetry_task
+    ingest >> clean >> sentiment >> transform >> load_sql >> telemetry

@@ -1,0 +1,4 @@
+-- Schema definitions have been split into dedicated scripts:
+--   1. sql/warehouse_schema.sql   (Dim_Product, Dim_Date, Fact_Customer_Feedback)
+--   2. sql/monitoring_schema.sql  (Fact_Pipeline_Runs, Fact_Pipeline_Errors, Fact_Pipeline_Throughput_Hourly)
+--   3. sql/aggregations.sql       (Power BI analytical views)

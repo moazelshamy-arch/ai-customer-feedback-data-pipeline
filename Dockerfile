@@ -9,5 +9,3 @@ USER airflow
 COPY requirements.txt /tmp/requirements.txt
 RUN pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu \
     && pip install --no-cache-dir -r /tmp/requirements.txt
-RUN pip install --no-cache-dir "apache-airflow==2.9.3" "sqlalchemy>=1.4.36,<2.0" --constraint "https://raw.githubusercontent.com/apache/airflow/constraints-2.9.3/constraints-3.11.txt"
-RUN pip install --no-cache-dir --upgrade "typing_extensions>=4.13.0"

@@ -1,9 +1,15 @@
-﻿import logging
+import logging
 import os
 import sys
+from logging.handlers import RotatingFileHandler
 
 
-def get_logger(name: str, log_dir: str = "logs") -> logging.Logger:
+def get_logger(
+    name: str,
+    log_dir: str = "logs",
+    max_bytes: int = 5 * 1024 * 1024,
+    backup_count: int = 5,
+) -> logging.Logger:
     os.makedirs(log_dir, exist_ok=True)
     logger = logging.getLogger(name)
     if not logger.handlers:
@@ -17,7 +23,13 @@ def get_logger(name: str, log_dir: str = "logs") -> logging.Logger:
         ch.setFormatter(formatter)
         logger.addHandler(ch)
 
-        fh = logging.FileHandler(os.path.join(log_dir, "pipeline.log"), encoding="utf-8")
+        fh = RotatingFileHandler(
+            os.path.join(log_dir, "pipeline.log"),
+            maxBytes=max_bytes,
+            backupCount=backup_count,
+            encoding="utf-8",
+            delay=True,
+        )
         fh.setFormatter(formatter)
         logger.addHandler(fh)
     return logger

@@ -1,4 +1,4 @@
-﻿x-airflow-common: &airflow-common
+x-airflow-common: &airflow-common
   build: .
   env_file:
     - .env
@@ -6,7 +6,7 @@
     AIRFLOW__CORE__EXECUTOR: SequentialExecutor
     AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: sqlite:////opt/airflow/db/airflow.db
     AIRFLOW__CORE__LOAD_EXAMPLES: 'false'
-    AIRFLOW__WEBSERVER__SECRET_KEY: 'sentiflow_airflow_secret_key_2026'
+    AIRFLOW__WEBSERVER__SECRET_KEY: '${AIRFLOW_SECRET_KEY:-change_me_dev_secret_key}'
     PYTHONPATH: /opt/airflow/project
   volumes:
     - ./airflow/dags:/opt/airflow/dags
@@ -16,7 +16,7 @@
     - ./sql:/opt/airflow/project/sql
     - ./data:/opt/airflow/project/data
     - ./logs:/opt/airflow/project/logs
-    - ./.env:/opt/airflow/project/.env
+    - ./.env:/opt/airflow/project/.env:ro
   working_dir: /opt/airflow/project
 
 services:
@@ -24,7 +24,11 @@ services:
     <<: *airflow-common
     user: "0:0"
     entrypoint: /bin/bash
-    command: -c "mkdir -p /opt/airflow/db && chown -R 50000:0 /opt/airflow/db && su -s /bin/bash airflow -c 'airflow db migrate && (airflow users create --username admin --firstname Moaz --lastname Elshamy --role Admin --email admin@example.com --password admin || true)'"
+    command:
+      - -c
+      - |
+        mkdir -p /opt/airflow/db && chown -R 50000:0 /opt/airflow/db
+        su -p -s /bin/bash airflow -c 'export HOME=/opt/airflow AIRFLOW_HOME=/opt/airflow; airflow db migrate && (airflow users create --username "$${AIRFLOW_ADMIN_USER:-admin}" --firstname Moaz --lastname Elshamy --role Admin --email "$${AIRFLOW_ADMIN_EMAIL:-admin@example.com}" --password "$${AIRFLOW_ADMIN_PASSWORD:-change_me_now}" || true)'
 
   airflow-webserver:
     <<: *airflow-common
