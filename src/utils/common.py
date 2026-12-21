@@ -11,6 +11,8 @@ from typing import Any
 import pandas as pd
 import yaml
 
+from src.utils.logger import get_logger
+
 _csv_limit = sys.maxsize
 while True:
     try:
@@ -112,6 +114,11 @@ def atomic_write_json(data: dict[str, Any], path: str) -> None:
         if os.path.exists(tmp_path):
             os.remove(tmp_path)
         raise
+
+
+def setup_logger(name: str, log_dir: str | None = None):
+    """Backward-compatible alias: modules import setup_logger from here."""
+    return get_logger(name, log_dir or "logs")
 
 
 def count_csv_rows(path: str) -> int:

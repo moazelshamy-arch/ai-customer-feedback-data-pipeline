@@ -554,3 +554,7 @@ def upload_monitoring_to_azure_sql(
     finally:
         if owns_engine:
             engine.dispose()
+
+
+if __name__ == "__main__":
+    print(upload_monitoring_to_azure_sql())

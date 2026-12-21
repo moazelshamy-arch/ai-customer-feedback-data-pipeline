@@ -279,3 +279,7 @@ def run_warehouse_transformation(config_path: str = "config/config.yaml") -> Dic
         "dim_date": dim_date,
         "fact": fact,
     }
+
+
+if __name__ == "__main__":
+    run_warehouse_transformation()
