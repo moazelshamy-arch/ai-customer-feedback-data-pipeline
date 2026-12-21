@@ -47,10 +47,12 @@ Four **different populations**. Do not add them together or read them as one fun
 | :-- | :-- | :-- |
 | **Raw → Bronze** | Maps aliases from 9 schemas, validates `review_id`, `product_id`, `product_name`, `review_text`, `source` and the 1–5 `rating` range, stamps `_ingested_at` and `source`, and quarantines bad rows to `data/failed/` with reason codes. | `src/ingestion/ingestion.py` |
 | **Bronze → Silver** | Strips HTML and URLs, flags duplicates and too-short text, detects EN/AR, normalizes dates. | `src/preprocessing/cleaning.py` |
-| **AI Sentiment** (between Silver and Gold) | `cardiffnlp/twitter-xlm-roberta-base-sentiment` returns **sentiment label + confidence**. Python rules add the **issue type** (sizing, material, shipping, color, price) and derive a 1–5 `ai_rating` clamped to the valid range. | `src/ai/sentiment_analysis.py` |
+| **AI Sentiment** (between Silver and Gold) | `cardiffnlp/twitter-xlm-roberta-base-sentiment` returns **sentiment label + confidence**. Python rules add the **issue type** (sizing, quality, shipping, color, price, packaging, customer service) and derive a 1–5 `ai_rating` clamped to the valid range. | `src/ai/sentiment_analysis.py` |
 | **Gold** | Saves flat AI-enriched reviews to `data/gold/`, then builds Star Schema tables. | `src/transformations/warehouse_transformer.py` |
-| **Azure SQL DW** | `CustomerFeedbackDW`: star schema tables + 3 analytical views. Only new `review_id` values are inserted. | `src/database/connection.py`, `sql/` |
+| **Azure SQL DW** | `CustomerFeedbackDW`: star schema tables + 3 analytical views. Loaded through staging tables and a `MERGE` on `review_id` (new rows are inserted, existing rows are updated). | `src/database/connection.py`, `sql/` |
 | **Power BI** | Reads the warehouse. 2 dashboards, 5 report pages. | `powerbi/*.pbix` |
+
+> **Data-quality note:** ingestion is deliberately strict. Most rejected rows (see `logs/monitoring_errors.csv`) fail `missing_or_invalid_product_name`: a review without a usable product name (missing, or just repeating the review text) is quarantined in `data/failed/`. When only a product ID is present, the name falls back to `Product_<id>`. Check the failure reasons there before changing this rule.
 
 ## Data warehouse model (`CustomerFeedbackDW`)
 
@@ -122,13 +124,19 @@ erDiagram
 
 **2 dimensions** (`Dim_Date`, `Dim_Product`) · **4 facts** (`Fact_Customer_Feedback` + 3 `Fact_Pipeline_*` monitoring facts) · **3 analytical views** (`vw_Summary_By_Product`, `vw_Summary_By_Date`, `vw_Summary_By_Issue`). The warehouse stores and aggregates the data; Power BI turns it into visuals.
 
+## Execution model: full dataset on Colab, micro-batches on Airflow
+
+The large run was done in the cloud, not inside Airflow, because AI scoring is slow on CPU. Raw -> Bronze -> Silver were produced first, the Silver file was uploaded to Google Drive, and a Google Colab (T4 GPU) notebook scored a balanced **200,000-review** sample with the XLM-RoBERTa sentiment model and saved the Gold file back to Drive. That Gold file feeds the star schema build and the Azure SQL load.
+
+The Airflow DAGs run the same pipeline code locally on **100-row micro-batches every 5 minutes**. This is intentional: it proves the automated flow (ingest -> clean -> AI -> warehouse -> Azure SQL -> monitoring) works end to end without a GPU. To process more rows per run, raise `PIPELINE_BATCH_SIZE` or lengthen the DAG schedule.
+
 ## Orchestration: 2 Airflow DAGs
 
 ```mermaid
 flowchart LR
     subgraph D1["DAG 1: customer_feedback_ai_pipeline (*/5 * * * *)"]
       direction LR
-      A[ingest_bronze_microbatch] --> B[clean_silver_layer] --> C[ai_sentiment_scoring] --> D[transform_star_schema] --> E[load_to_azure_sql] --> F[update_monitoring_telemetry]
+      A[ingest_data] --> B[clean_data] --> C[analyze_sentiment] --> D[transform_warehouse] --> E[load_to_azure_sql] --> F[update_monitoring_telemetry]
     end
     subgraph D2["DAG 2: pipeline_performance_monitoring (*/5 * * * *)"]
       direction LR
@@ -154,11 +162,14 @@ cp .env.example .env            # then edit DB_SERVER, DB_NAME, DB_USER, DB_PASS
 # 2. Build the Airflow image (Python 3.11, Airflow 2.9.3, CPU PyTorch, ODBC Driver 18)
 docker compose up -d --build
 
-# 3. One-time: pre-cache the XLM-RoBERTa weights (~1.1 GB) so tasks do not time out
+# 3. One-time: create the schema, monitoring tables and views in Azure SQL (idempotent, never drops data)
+docker compose exec airflow-scheduler python -m src.database.connection --init-only
+
+# 4. One-time: pre-cache the XLM-RoBERTa weights (~1.1 GB) so tasks do not time out
 docker compose exec -e HF_HUB_DISABLE_XET=1 airflow-scheduler python -c \
   "from transformers import AutoTokenizer, AutoModelForSequenceClassification as M; m='cardiffnlp/twitter-xlm-roberta-base-sentiment'; AutoTokenizer.from_pretrained(m); M.from_pretrained(m); print('Model cached')"
 
-# 4. Start both DAGs
+# 5. Start both DAGs
 docker compose exec airflow-scheduler airflow dags unpause customer_feedback_ai_pipeline
 docker compose exec airflow-scheduler airflow dags unpause pipeline_performance_monitoring
 ```
@@ -177,7 +188,7 @@ docker compose stop
 
 ```bash
 python main.py --skip-ai --skip-db      # ingest, clean, transform only
-python main.py --limit 500              # score 500 new rows, then load to Azure SQL
+python main.py --batch-size 500 --limit 500   # ingest 500 rows, score up to 500 pending rows, then load to Azure SQL
 ```
 
 </details>
@@ -193,7 +204,7 @@ python main.py --limit 500              # score 500 new rows, then load to Azure
 | `cleaning` | `src/preprocessing/cleaning.py` | HTML/URL stripping, duplicate and length checks, EN/AR language, date fallback |
 | `sentiment_analysis` | `src/ai/sentiment_analysis.py` | Model inference, `ai_rating`, rule-based issue type, checkpointed Gold output |
 | `warehouse_transformer` | `src/transformations/warehouse_transformer.py` | Builds `dim_product`, `dim_date`, `fact_customer_feedback` CSVs |
-| `connection` | `src/database/connection.py` | Azure SQL engine, auto-pause retry, DDL execution, incremental load, views refresh |
+| `connection` | `src/database/connection.py` | Azure SQL engine, auto-pause retry, schema/views deployment (`python -m src.database.connection`), MERGE load |
 | `pipeline_monitor` | `src/monitoring/pipeline_monitor.py` | Stage telemetry, error analysis, hourly throughput, upload to `Fact_Pipeline_*` |
 | orchestration | `main.py`, `airflow/dags/*.py` | CLI entry point and the 2 DAGs |
 
@@ -219,11 +230,11 @@ python main.py --limit 500              # score 500 new rows, then load to Azure
 
 | View | Grain |
 | :-- | :-- |
-| `vw_Summary_By_Product` | product × sentiment, with average customer rating, AI rating, confidence |
-| `vw_Summary_By_Date` | date × sentiment, with `has_original_date` flag |
-| `vw_Summary_By_Issue` | issue type × sentiment × language × source |
+| `vw_Summary_By_Product` | one row per product: sentiment counts and percentages, average customer rating, AI rating, confidence |
+| `vw_Summary_By_Date` | one row per date: sentiment counts and percentages, averages, plus `verified_date_reviews` (reviews that had an original date) |
+| `vw_Summary_By_Issue` | one row per issue type: sentiment counts and percentages, averages, distinct products, share of all reviews |
 
-**Issue types assigned by rules:** Sizing & Fit, Material & Quality, Shipping & Delivery, Color & Appearance, Price & Value, plus `No Specific Issue` (positive) and `General Feedback` fallbacks.
+**Issue types assigned by rules:** Sizing & Fit, Quality & Durability, Shipping & Delivery, Color & Appearance, Price & Value, Packaging, Customer Service, plus `No Issue` (positive reviews) and `General` (fallback).
 
 </details>
 
@@ -299,8 +310,17 @@ Built for the **DEPI Round 5, Microsoft Data Engineer Track** (Group `GHR5_AIS5_
 ├── powerbi/               Pipeline1 dashboard.pbix, Performance dashboard.pbix
 ├── sql/                   warehouse_schema.sql, aggregations.sql, monitoring_schema.sql
 ├── src/                   ai, database, ingestion, monitoring, preprocessing, transformations, utils
-├── tests/                 test stubs (to be filled)
+├── tests/                 test_smoke.py (logger + SQL batch splitter) and empty stubs for the rest
 ├── Dockerfile · docker-compose.yaml · docker-compose.override.yml
 ├── main.py                CLI entry point
 └── requirements.txt · .env.example
 ```
+
+## Latest update
+
+- **Azure SQL bootstrap:** `python -m src.database.connection` now deploys `warehouse_schema.sql`, `monitoring_schema.sql` and `aggregations.sql` (idempotent). It then loads the warehouse CSVs; add `--init-only` to deploy without loading.
+- **Logging fix:** `setup_logger` was imported in several modules but did not exist, so a silent fallback logger was used. It now exists in `src/utils/common.py`, and logs are written to `logs/pipeline.log`.
+- **Telemetry fix:** the main DAG now records real `records_in` / `records_out` per stage and writes a `FAILED` row when a stage raises.
+- **README sync:** DAG task names, issue types, view descriptions, load behaviour (`MERGE`) and the CLI example now match the code. Added the Colab-vs-Airflow execution model and a data-quality note on strict ingestion.
+- **Tests:** added `tests/test_smoke.py`. Run `python -m pytest tests/test_smoke.py -q`.
+- **Module entry points:** `python -m src.ai.sentiment_analysis`, `python -m src.transformations.warehouse_transformer` and `python -m src.monitoring.pipeline_monitor` now actually run their stage (before, they exited silently without doing anything).

@@ -735,3 +735,60 @@ def load_warehouse_to_sql(
     finally:
         if owns_engine:
             engine.dispose()
+
+
+def init_database(
+    config_path: str = "config/config.yaml",
+    db_config_path: str = "config/database.yaml",
+    engine: Optional[Engine] = None,
+) -> Dict[str, int]:
+    """Deploy warehouse schema, monitoring schema, then analytical views.
+
+    All scripts are idempotent (IF NOT EXISTS / CREATE OR ALTER) and never drop data.
+    """
+    cfg = load_config(config_path)
+    db_cfg = cfg.get("database", {})
+    paths = cfg.get("paths", {})
+    logger = setup_logger("database", paths.get("logs_dir", "logs"))
+
+    schema_path = Path(db_cfg.get("schema_path", "sql/warehouse_schema.sql"))
+    views_path = Path(db_cfg.get("views_path", "sql/aggregations.sql"))
+    monitoring_path = Path(db_cfg.get("monitoring_schema_path", schema_path.parent / "monitoring_schema.sql"))
+
+    owns_engine = engine is None
+    if engine is None:
+        engine = get_sql_engine(db_config_path=db_config_path)
+
+    try:
+        wait_for_azure_db(engine, logger=logger)
+        executed: Dict[str, int] = {}
+        for label, script in (
+            ("warehouse_schema", schema_path),
+            ("monitoring_schema", monitoring_path),
+            ("views", views_path),
+        ):
+            executed[label] = execute_sql_script(engine, script, logger=logger)
+        return executed
+    finally:
+        if owns_engine:
+            engine.dispose()
+
+
+def main() -> None:
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        description="Deploy Azure SQL schema, monitoring tables and views (idempotent), then load the warehouse CSVs. Use --init-only to skip the load."
+    )
+    parser.add_argument("--config", default="config/config.yaml", help="Path to YAML pipeline config")
+    parser.add_argument("--db-config", default="config/database.yaml", help="Path to optional database YAML")
+    parser.add_argument("--init-only", action="store_true", help="Only deploy schema/views; do not load the warehouse CSVs")
+    args = parser.parse_args()
+
+    print("Deployed batches:", init_database(config_path=args.config, db_config_path=args.db_config))
+    if not args.init_only:
+        print("Loaded rows:", load_warehouse_to_sql(config_path=args.config, db_config_path=args.db_config))
+
+
+if __name__ == "__main__":
+    main()

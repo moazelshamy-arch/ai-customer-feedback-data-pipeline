@@ -538,3 +538,7 @@ def run_sentiment_analysis(
     if new_gold_frames:
         return pd.concat(new_gold_frames, ignore_index=True)
     return pd.DataFrame(columns=GOLD_COLS)
+
+
+if __name__ == "__main__":
+    run_sentiment_analysis()

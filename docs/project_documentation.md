@@ -1,5 +1,7 @@
 # AI-Enhanced Customer Feedback Data Pipeline (Fashion Domain)
 
+> **Status note (Dec 2026):** the README and the code are the source of truth. Sections 8.2 and 8.3 are historical hand-over notes: the Azure SQL warehouse and the Docker/Airflow stack described there as pending are now in place (see README). The loader performs a `MERGE` upsert on `review_id` (it updates existing rows, not insert-only), and `python -m src.database.connection` deploys the schema, monitoring tables and views and then loads the warehouse CSVs (use `--init-only` to skip the load).
+
 > **Project:** `AI-Customer-Feedback-Pipeline`  
 > **Workspace:** `E:\AI-Customer-Feedback-Pipeline` (Windows 11, PowerShell, `.venv`)  
 > **Schema version:** Final Data Schema Contract v3 / v3.1  
